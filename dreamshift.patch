@@ -1,0 +1,170 @@
+diff --git a/web/tasksync.ts b/web/tasksync.ts
+--- a/web/tasksync.ts
++++ b/web/tasksync.ts
+@@ -94,3 +94,26 @@
+ 
+ /** A full load while connected, also when no message was missed: cheap insurance against a lost one. */
+ export const RESYNC_MS = 60_000;
++
++export class TaskReads {
++  private pending = new Set<Set<string>>();
++
++  deleted(id: string) {
++    for (const removed of this.pending) removed.add(id);
++  }
++
++  open() {
++    const removed = new Set<string>();
++    this.pending.add(removed);
++    const keep = <T extends { id: string }>(rows: readonly T[]) => rows.filter((row) => !removed.has(row.id));
++    return {
++      keep,
++      active<T extends Synced>(live: T[], rows: T[], askedAt: number) {
++        const accepted = keep(rows);
++        for (const row of live) if (removed.has(row.id)) accepted.push(row);
++        return mergeLoaded(live, accepted, askedAt, false);
++      },
++      close: () => { this.pending.delete(removed); },
++    };
++  }
++}
+diff --git a/web/App.tsx b/web/App.tsx
+--- a/web/App.tsx
++++ b/web/App.tsx
+@@ -111,7 +111,7 @@
+ import { giveSideInput, setSideRoot, sideOwns, useSideOwns } from "./chatowner.ts";
+ import { SideTabs } from "./SideTabs.tsx";
+ import { Peek } from "./Peek.tsx";
+-import { RESYNC_MS, forkedTitle, loadRetryMs, mergeLoaded, mergeSome } from "./tasksync.ts";
++import { RESYNC_MS, TaskReads, forkedTitle, loadRetryMs, mergeLoaded, mergeSome } from "./tasksync.ts";
+ import { amAdmin, canDo, filterTasks, isMine, nextWho, isMultiplayer, myBot, myId, onlyText, personName, setMe, showRowOwner, teammateNote, type Me, type OwnerAction, type Who } from "./team.ts";
+ import { HANDOVER_EVENT, OFFER_HEAD, TEAMMATE_ALLOW, TEAMMATE_DECLINE, handoverShown, heldMessageOf, offeredToMe, withOffers } from "./takeover.ts";
+ import { Avatar } from "./Team.tsx";
+@@ -420,6 +420,7 @@
+   // The service's task list lives in web/taskstore.ts: an unchanged task keeps its object, so only what shows a changed
+   // task draws again (the memoized sidebar rows, the open chat).
+   const serverTasks = useTaskList();
++  const taskReads = useRef(new TaskReads());
+   // Every action shows at once; the service gets it in the background (web/optimistic.ts).
+   const { tasks: tasksAll, mutate, add: addNow, pending: pendingTasks, removeChat, deletingIds, fullLoaded } = useOptimisticTasks(serverTasks);
+   const pendingTasksRef = useRef(pendingTasks);
+@@ -2935,11 +2936,13 @@
+       loadRetry = null;
+       loading = true;
+       const askedAt = Date.now();
++      const read = taskReads.current.open();
+       api
+         .tasks()
+         .then((t) => {
++          if (closed) return;
+           loadTry = 0;
+-          setTasks((live) => mergeLoaded(live, t, askedAt, false));
++          setTasks((live) => read.active(live, t, askedAt));
+           setLoaded(true);
+         })
+         .catch(() => {
+@@ -2947,6 +2950,7 @@
+           loadRetry = setTimeout(loadTasks, loadRetryMs(loadTry++));
+         })
+         .finally(() => {
++          read.close();
+           loading = false;
+         });
+     };
+@@ -3018,6 +3022,9 @@
+             return next;
+           });
+         } else if (msg.type === "task-deleted") {
++          taskReads.current.deleted(msg.id);
++          fullLoaded.current.delete(msg.id);
++          sideFull.current.delete(msg.id);
+           setTasks((list) => list.filter((t) => t.id !== msg.id));
+         } else if (msg.type === "event") {
+           const owner = tasksRef.current.find((t) => t.id === msg.taskId);
+@@ -3359,10 +3366,12 @@
+   useEffect(() => {
+     if (!sideChatId || sideFull.current.has(sideChatId) || pendingTasks.has(sideChatId)) return;
+     sideFull.current.add(sideChatId);
++    const read = taskReads.current.open();
+     api
+       .task(sideChatId)
+-      .then((t) => setTasks((live) => mergeSome(live, [t])))
+-      .catch(() => {});
++      .then((t) => setTasks((live) => mergeSome(live, read.keep([t]))))
++      .catch(() => {})
++      .finally(read.close);
+   }, [sideChatId, pendingTasks]);
+   const rowSel = mainTask?.id ?? selected;
+   // The archive comes in pages (server/tasklist.ts): the first when the Archive list opens, the next ones as the person
+@@ -3390,15 +3399,17 @@
+   const loadArchive = useCallback((before: string | null) => {
+     if (archiveBusy.current) return;
+     archiveBusy.current = true;
++    const read = taskReads.current.open();
+     api
+       .archive(before)
+       .then((page) => {
+-        setTasks((live) => mergeSome(live, page.tasks));
++        setTasks((live) => mergeSome(live, read.keep(page.tasks)));
+         setArchiveNext(page.next);
+       })
+       // A first page that fails ends the Archive's shimmer (it waits for `archiveNext`), it never shimmers for good.
+       .catch(() => before === null && setArchiveNext((n) => (n === undefined ? null : n)))
+       .finally(() => {
++        read.close();
+         archiveBusy.current = false;
+       });
+   }, []);
+@@ -3442,15 +3453,29 @@
+     const q = query.trim();
+     if (!loaded || (tab !== "archived" && phone) || !q) return;
+     // Also with the whole archive paged in: the pages hold prompts and briefs cut.
+-    return askArchive(
+-      () => api.archive(null, q),
+-      (page) => {
+-        setTasks((live) => mergeSome(live, page.tasks));
+-        setArchiveFound({ q, ids: new Set(page.tasks.map((t) => t.id)) });
++    let release: (() => void) | undefined;
++    const cancel = askArchive(
++      () => {
++        const read = taskReads.current.open();
++        release = read.close;
++        return api.archive(null, q).then((page) => ({ page, read }));
++      },
++      ({ page, read }) => {
++        const accepted = read.keep(page.tasks);
++        read.close();
++        setTasks((live) => mergeSome(live, accepted));
++        setArchiveFound({ q, ids: new Set(accepted.map((t) => t.id)) });
+       },
+       undefined,
+-      () => setArchiveFound({ q, ids: new Set() }),
++      () => {
++        release?.();
++        setArchiveFound({ q, ids: new Set() });
++      },
+     );
++    return () => {
++      cancel();
++      release?.();
++    };
+   }, [loaded, tab, phone, query]);
+   // While the service still searches the archive (or its first page is on the way), the list is not complete yet:
+   // it shows a shimmer where more rows will come, never "Nothing here" or "No chats match" too early.
+@@ -3466,12 +3491,14 @@
+     if (have && "commands" in have) return;
+     const load = Symbol();
+     fullLoaded.current.set(selected, load);
++    const read = taskReads.current.open();
+     api
+       .task(selected)
+       .then((t) => {
+-        if (fullLoaded.current.get(selected) === load) setTasks((live) => mergeSome(live, [t]));
++        if (fullLoaded.current.get(selected) === load) setTasks((live) => mergeSome(live, read.keep([t])));
+       })
+-      .catch(() => {});
++      .catch(() => {})
++      .finally(read.close);
+   }, [loaded, selected, inboxThread, tasksAll, pendingTasks, deletingIds, fullLoaded]);
+   // A task opens on the chat that was open in it last (like Conductor's tabs).
+   const lastChat = useRef<Record<string, string>>({});

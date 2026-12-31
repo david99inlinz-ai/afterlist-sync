@@ -1,0 +1,92 @@
+{
+  "events": [
+    {
+      "op": "upsert",
+      "row": {
+        "id": "one",
+        "title": "Old row",
+        "archived": true,
+        "updatedAt": 42
+      }
+    },
+    {
+      "op": "begin",
+      "key": "p",
+      "kind": "archive"
+    },
+    {
+      "op": "begin",
+      "key": "s",
+      "kind": "search"
+    },
+    {
+      "op": "begin",
+      "key": "d",
+      "kind": "detail",
+      "id": "one"
+    },
+    {
+      "op": "delete",
+      "id": "one"
+    },
+    {
+      "op": "complete",
+      "key": "p",
+      "rows": [
+        {
+          "id": "one",
+          "title": "Old row",
+          "archived": true,
+          "updatedAt": 42
+        },
+        {
+          "id": "two",
+          "title": "Normal row",
+          "archived": true,
+          "updatedAt": 42
+        }
+      ]
+    },
+    {
+      "op": "checkpoint",
+      "name": "after-delete"
+    },
+    {
+      "op": "upsert",
+      "row": {
+        "id": "one",
+        "title": "Recreated row",
+        "archived": false,
+        "updatedAt": 42
+      }
+    },
+    {
+      "op": "complete",
+      "key": "s",
+      "rows": [
+        {
+          "id": "one",
+          "title": "Old row",
+          "archived": true,
+          "updatedAt": 42
+        }
+      ]
+    },
+    {
+      "op": "complete",
+      "key": "d",
+      "rows": [
+        {
+          "id": "one",
+          "title": "Old row",
+          "archived": true,
+          "updatedAt": 42
+        }
+      ]
+    },
+    {
+      "op": "checkpoint",
+      "name": "after-recreation"
+    }
+  ]
+}
